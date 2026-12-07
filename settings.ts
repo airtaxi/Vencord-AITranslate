@@ -17,6 +17,13 @@ export const settings = definePluginSettings({
         default: "",
         multiline: true
     },
+    dmChannelIds: {
+        type: OptionType.STRING,
+        displayName: "자동 번역 DM",
+        description: "자동 번역할 DM과 그룹 DM의 채널 ID 목록입니다. 쉼표나 줄바꿈으로 구분하며, DM 목록의 우클릭 메뉴에서도 추가하거나 뺄 수 있습니다.",
+        default: "",
+        multiline: true
+    },
     endpoint: {
         type: OptionType.STRING,
         displayName: "API 엔드포인트",
@@ -105,4 +112,14 @@ export function setGuildEnabled(guildId: string, enabled: boolean) {
     const ids = parseIds(settings.store.guildIds).filter(id => id !== guildId);
     if (enabled) ids.push(guildId);
     settings.store.guildIds = ids.join(", ");
+}
+
+export function isDmChannelEnabled(channelId: string | null | undefined) {
+    return channelId != null && parseIds(settings.store.dmChannelIds).includes(channelId);
+}
+
+export function setDmChannelEnabled(channelId: string, enabled: boolean) {
+    const ids = parseIds(settings.store.dmChannelIds).filter(id => id !== channelId);
+    if (enabled) ids.push(channelId);
+    settings.store.dmChannelIds = ids.join(", ");
 }

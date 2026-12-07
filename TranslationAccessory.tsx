@@ -24,7 +24,7 @@ function TranslateIcon() {
 
 export function TranslationAccessory({ message }: { message: Message; }) {
     const forceUpdate = useForceUpdater();
-    const { guildIds, autoTranslateWindowHours, requireLatinLetters } = settings.use(["guildIds", "autoTranslateWindowHours", "requireLatinLetters"]);
+    const { guildIds, dmChannelIds, autoTranslateWindowHours, requireLatinLetters } = settings.use(["guildIds", "dmChannelIds", "autoTranslateWindowHours", "requireLatinLetters"]);
     const isEmbedded = Boolean((message as any).vencordEmbeddedBy);
     const text = getMessageText(message);
 
@@ -34,7 +34,7 @@ export function TranslationAccessory({ message }: { message: Message; }) {
         if (isEmbedded) return;
         if (shouldAutoTranslate(message) || getTranslation(message.id))
             requestTranslation(message);
-    }, [message.id, text, guildIds, autoTranslateWindowHours, requireLatinLetters]);
+    }, [message.id, text, guildIds, dmChannelIds, autoTranslateWindowHours, requireLatinLetters]);
 
     const entry = getTranslation(message.id);
     if (isEmbedded || !entry) return null;

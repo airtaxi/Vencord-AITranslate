@@ -9,7 +9,7 @@ import { PluginNative } from "@utils/types";
 import { Message } from "@vencord/discord-types";
 import { ChannelStore, GuildMemberStore, MessageStore, UserStore } from "@webpack/common";
 
-import { isGuildEnabled, REASONING_EFFORT_UNSET, settings } from "./settings";
+import { isDmChannelEnabled, isGuildEnabled, REASONING_EFFORT_UNSET, settings } from "./settings";
 
 const Native = VencordNative.pluginHelpers.AITranslate as PluginNative<typeof import("./native")>;
 const logger = new Logger("AITranslate");
@@ -111,8 +111,11 @@ export function shouldAutoTranslate(message: Message) {
     if (!message?.id || !message.author) return false;
     if (message.author.id === UserStore.getCurrentUser()?.id) return false;
 
-    const guildId = ChannelStore.getChannel(message.channel_id)?.guild_id;
-    if (!isGuildEnabled(guildId)) return false;
+    const channel = ChannelStore.getChannel(message.channel_id);
+    const isEnabled = channel?.guild_id
+        ? isGuildEnabled(channel.guild_id)
+        : isDmChannelEnabled(message.channel_id);
+    if (!isEnabled) return false;
 
     const windowHours = Number(settings.store.autoTranslateWindowHours);
     if (windowHours > 0 && Date.now() - getSnowflakeTimestamp(message.id) > windowHours * 3_600_000)
