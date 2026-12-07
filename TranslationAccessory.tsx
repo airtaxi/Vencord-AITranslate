@@ -7,8 +7,9 @@
 import { classNameFactory } from "@utils/css";
 import { useForceUpdater } from "@utils/react";
 import { Message } from "@vencord/discord-types";
-import { Parser, SelectedChannelStore, useEffect } from "@webpack/common";
+import { Parser, SelectedChannelStore, useEffect, useLayoutEffect, useRef } from "@webpack/common";
 
+import { captureScrollPosition, restoreScrollPosition, ScrollSnapshot } from "./scrollAnchor";
 import { settings } from "./settings";
 import { getMessageText, getTranslation, requestTranslation, shouldAutoTranslate, subscribeTranslation } from "./translator";
 
@@ -28,7 +29,20 @@ export function TranslationAccessory({ message }: { message: Message; }) {
     const isEmbedded = Boolean((message as any).vencordEmbeddedBy);
     const text = getMessageText(message);
 
-    useEffect(() => subscribeTranslation(message.id, forceUpdate), [message.id]);
+    const scrollSnapshotRef = useRef<ScrollSnapshot | null>(null);
+
+    useEffect(() => subscribeTranslation(message.id, () => {
+        scrollSnapshotRef.current ??= captureScrollPosition(message.channel_id, message.id);
+        forceUpdate();
+    }), [message.id]);
+
+    useLayoutEffect(() => {
+        const snapshot = scrollSnapshotRef.current;
+        if (!snapshot) return;
+
+        scrollSnapshotRef.current = null;
+        restoreScrollPosition(snapshot);
+    });
 
     useEffect(() => {
         if (isEmbedded) return;
