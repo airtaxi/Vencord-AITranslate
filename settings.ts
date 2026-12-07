@@ -73,6 +73,14 @@ export const settings = definePluginSettings({
         default: 10,
         stickToMarkers: true
     },
+    batchSize: {
+        type: OptionType.SLIDER,
+        displayName: "한 요청에 묶을 메시지 수",
+        description: "같은 채널에서 번역을 기다리는 메시지를 이 수만큼 한 요청에 묶어서 보냅니다. 묶을수록 요청 수와 중복으로 보내는 문맥이 줄어들지만, 묶인 메시지는 응답이 끝날 때 한꺼번에 표시됩니다. 1로 두면 메시지마다 따로 요청합니다.",
+        markers: [1, 3, 5, 10, 15, 20],
+        default: 10,
+        stickToMarkers: true
+    },
     autoTranslateWindowHours: {
         type: OptionType.SELECT,
         displayName: "자동 번역 기간",

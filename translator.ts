@@ -18,6 +18,9 @@ const NO_TRANSLATION_MARKER = "[[NO_TRANSLATION]]";
 const MAX_CONCURRENT_REQUESTS = 3;
 const MAX_CACHED_ENTRIES = 2000;
 const MAX_CONTEXT_MESSAGE_LENGTH = 600;
+const MAX_INTERLEAVED_CONTEXT_MESSAGES = 30;
+const MAX_BATCH_SOURCE_LENGTH = 8000;
+const BATCH_COLLECT_DELAY_MS = 100;
 const WEB_REQUEST_TIMEOUT_MS = 120_000;
 const DISCORD_EPOCH = 1420070400000n;
 
@@ -40,10 +43,19 @@ export interface TranslationEntry {
     error?: string;
 }
 
+interface QueueItem {
+    message: Message;
+    source: string;
+    entry: TranslationEntry;
+    /** Sends the message in a request of its own instead of grouping it with other messages. */
+    single: boolean;
+}
+
 const entries = new Map<string, TranslationEntry>();
 const listeners = new Map<string, Set<() => void>>();
-const queue: (() => Promise<void>)[] = [];
+const queue: QueueItem[] = [];
 let activeRequests = 0;
+let isPumpScheduled = false;
 
 export function getTranslation(messageId: string) {
     return entries.get(messageId);
@@ -100,6 +112,11 @@ function isOlderSnowflake(id: string, otherId: string) {
     return id.length !== otherId.length ? id.length < otherId.length : id < otherId;
 }
 
+function compareMessages(a: Message, b: Message) {
+    if (a.id === b.id) return 0;
+    return isOlderSnowflake(a.id, b.id) ? -1 : 1;
+}
+
 function hasTranslatableText(text: string) {
     const stripped = NON_TEXT_PATTERNS.reduce((result, pattern) => result.replace(pattern, " "), text);
     return settings.store.requireLatinLetters
@@ -134,46 +151,108 @@ export function requestTranslation(message: Message, force = false) {
     const entry: TranslationEntry = { status: "pending", source };
     setEntry(message.id, entry);
 
-    enqueue(async () => {
-        if (entries.get(message.id) !== entry) return;
-
-        try {
-            const text = await translateMessage(message, source);
-            if (entries.get(message.id) !== entry) return;
-
-            setEntry(message.id, text == null
-                ? { status: "skipped", source }
-                : { status: "done", source, text });
-        } catch (e) {
-            if (entries.get(message.id) !== entry) return;
-
-            logger.error("Failed to translate message", message.id, e);
-            setEntry(message.id, {
-                status: "error",
-                source,
-                error: e instanceof Error ? e.message : String(e)
-            });
-        }
-    });
+    enqueue({ message, source, entry, single: false });
 }
 
 export function hideTranslation(messageId: string) {
     setEntry(messageId, { status: "hidden", source: entries.get(messageId)?.source ?? "" });
 }
 
-function enqueue(task: () => Promise<void>) {
-    queue.push(task);
-    pumpQueue();
+function isCurrent(item: QueueItem) {
+    return entries.get(item.message.id) === item.entry;
+}
+
+function completeItem(item: QueueItem, text: string | null) {
+    if (!isCurrent(item)) return;
+
+    setEntry(item.message.id, text == null
+        ? { status: "skipped", source: item.source }
+        : { status: "done", source: item.source, text });
+}
+
+function failItem(item: QueueItem, error: unknown) {
+    if (!isCurrent(item)) return;
+
+    logger.error("Failed to translate message", item.message.id, error);
+    setEntry(item.message.id, {
+        status: "error",
+        source: item.source,
+        error: error instanceof Error ? error.message : String(error)
+    });
+}
+
+/** Queues a message and waits briefly so that messages rendered together can share one request. */
+function enqueue(item: QueueItem) {
+    queue.push(item);
+    if (isPumpScheduled) return;
+
+    isPumpScheduled = true;
+    setTimeout(() => {
+        isPumpScheduled = false;
+        pumpQueue();
+    }, BATCH_COLLECT_DELAY_MS);
+}
+
+/**
+ * Takes the most recently queued message and up to the configured batch size of other queued
+ * messages from the same channel, sorted from oldest to newest.
+ */
+function takeBatch() {
+    const first = queue.pop()!;
+    const batch = [first];
+    if (first.single) return batch;
+
+    const limit = Math.max(1, Math.round(settings.store.batchSize));
+    let sourceLength = first.source.length;
+
+    for (let i = queue.length - 1; i >= 0 && batch.length < limit; i--) {
+        const item = queue[i];
+        if (item.single || item.message.channel_id !== first.message.channel_id || !isCurrent(item)) continue;
+        if (sourceLength + item.source.length > MAX_BATCH_SOURCE_LENGTH) continue;
+
+        sourceLength += item.source.length;
+        batch.push(item);
+        queue.splice(i, 1);
+    }
+
+    return batch.sort((a, b) => compareMessages(a.message, b.message));
 }
 
 function pumpQueue() {
     while (activeRequests < MAX_CONCURRENT_REQUESTS && queue.length) {
-        const task = queue.pop()!;
+        const batch = takeBatch().filter(isCurrent);
+        if (!batch.length) continue;
+
         activeRequests++;
-        task().finally(() => {
+        runBatch(batch).finally(() => {
             activeRequests--;
             pumpQueue();
         });
+    }
+}
+
+async function runBatch(batch: QueueItem[]) {
+    if (batch.length === 1) {
+        const [item] = batch;
+        try {
+            completeItem(item, await translateMessage(item.message, item.source));
+        } catch (e) {
+            failItem(item, e);
+        }
+        return;
+    }
+
+    let results: Map<string, string | null>;
+    try {
+        results = await translateBatch(batch);
+    } catch (e) {
+        batch.forEach(item => failItem(item, e));
+        return;
+    }
+
+    for (const item of batch) {
+        if (results.has(item.message.id)) completeItem(item, results.get(item.message.id)!);
+        else if (isCurrent(item)) queue.push({ ...item, single: true });
     }
 }
 
@@ -200,12 +279,24 @@ function toReadableText(text: string, guildId: string | undefined) {
         : readable;
 }
 
+function toContextLine(message: Message, guildId: string | undefined) {
+    return `${getDisplayName(message, guildId)}: ${toReadableText(getMessageText(message), guildId)}`;
+}
+
+function toAttributeValue(text: string) {
+    return text.replace(/"/g, "'");
+}
+
+function getLoadedMessages(channelId: string) {
+    return (MessageStore.getMessages(channelId)?._array ?? [])
+        .filter(m => m.author && getMessageText(m).trim());
+}
+
 function getContextMessages(message: Message, limit: number) {
     if (limit <= 0) return [];
 
-    const loaded = MessageStore.getMessages(message.channel_id)?._array ?? [];
-    return loaded
-        .filter(m => m.author && isOlderSnowflake(m.id, message.id) && getMessageText(m).trim())
+    return getLoadedMessages(message.channel_id)
+        .filter(m => isOlderSnowflake(m.id, message.id))
         .slice(-limit);
 }
 
@@ -215,22 +306,38 @@ function getReferencedMessage(message: Message) {
     return MessageStore.getMessage(reference.channel_id ?? message.channel_id, reference.message_id);
 }
 
-function buildRequestMessages(message: Message, source: string) {
-    const guildId = ChannelStore.getChannel(message.channel_id)?.guild_id;
-    const language = settings.store.targetLanguage.trim() || "Korean";
-    const customInstructions = settings.store.customInstructions.trim();
+function getTargetLanguage() {
+    return settings.store.targetLanguage.trim() || "Korean";
+}
 
-    const systemLines = [
+function buildSystemContent(language: string, outputLines: string[], contextLines: string[]) {
+    const lines = [
         `You translate Discord chat messages into ${language}.`,
-        "Reply with only the translation of the text inside <message>. Do not add quotes, notes, romanization, or explanations.",
+        ...outputLines,
         "Keep Discord markdown, line breaks, mentions such as <@123>, <#123>, and <@&123>, custom emoji such as <:name:123>, timestamps such as <t:123>, URLs, and code blocks exactly as they are.",
         "Match the tone of the original. Casual chat stays casual, and slang or abbreviations become natural equivalents rather than literal translations.",
-        "Use <context> and <reply_to> only to understand references, abbreviations, and who is talking to whom. Never translate them.",
-        `If the text inside <message> is already written in ${language}, or contains nothing that needs translation, reply with exactly ${NO_TRANSLATION_MARKER}.`
+        ...contextLines
     ];
 
+    const customInstructions = settings.store.customInstructions.trim();
     if (customInstructions)
-        systemLines.push("", "Additional instructions:", customInstructions);
+        lines.push("", "Additional instructions:", customInstructions);
+
+    return lines.join("\n");
+}
+
+function buildRequestMessages(message: Message, source: string) {
+    const guildId = ChannelStore.getChannel(message.channel_id)?.guild_id;
+    const language = getTargetLanguage();
+
+    const systemContent = buildSystemContent(
+        language,
+        ["Reply with only the translation of the text inside <message>. Do not add quotes, notes, romanization, or explanations."],
+        [
+            "Use <context> and <reply_to> only to understand references, abbreviations, and who is talking to whom. Never translate them.",
+            `If the text inside <message> is already written in ${language}, or contains nothing that needs translation, reply with exactly ${NO_TRANSLATION_MARKER}.`
+        ]
+    );
 
     const userLines: string[] = [];
 
@@ -238,28 +345,85 @@ function buildRequestMessages(message: Message, source: string) {
     if (context.length) {
         userLines.push("<context>");
         for (const contextMessage of context)
-            userLines.push(`${getDisplayName(contextMessage, guildId)}: ${toReadableText(getMessageText(contextMessage), guildId)}`);
+            userLines.push(toContextLine(contextMessage, guildId));
         userLines.push("</context>", "");
     }
 
     const referenced = getReferencedMessage(message);
-    if (referenced?.author) {
-        userLines.push(
-            "<reply_to>",
-            `${getDisplayName(referenced, guildId)}: ${toReadableText(getMessageText(referenced), guildId)}`,
-            "</reply_to>",
-            ""
-        );
-    }
+    if (referenced?.author)
+        userLines.push("<reply_to>", toContextLine(referenced, guildId), "</reply_to>", "");
 
     userLines.push(
-        `<message author="${getDisplayName(message, guildId).replace(/"/g, "'")}">`,
+        `<message author="${toAttributeValue(getDisplayName(message, guildId))}">`,
         source,
         "</message>"
     );
 
     return [
-        { role: "system", content: systemLines.join("\n") },
+        { role: "system", content: systemContent },
+        { role: "user", content: userLines.join("\n") }
+    ];
+}
+
+/**
+ * Builds one chronological transcript in which the messages to translate are wrapped in numbered
+ * <message> elements and the surrounding messages are plain context lines.
+ */
+function buildBatchRequestMessages(batch: QueueItem[]) {
+    const { channel_id: channelId } = batch[0].message;
+    const guildId = ChannelStore.getChannel(channelId)?.guild_id;
+    const language = getTargetLanguage();
+
+    const systemContent = buildSystemContent(
+        language,
+        [
+            "The user content is a chat transcript inside <conversation>, in chronological order. Lines in the form \"name: text\" are context. The messages to translate are wrapped in <message id=\"...\"> elements.",
+            "Translate the text inside each <message> element on its own.",
+            "Reply with only a JSON object in the form {\"translations\":[{\"id\":\"1\",\"text\":\"...\"}]}, with one entry for every <message> element in the same order. Do not wrap it in a code block, and do not add notes, romanization, or explanations."
+        ],
+        [
+            "Use the context lines and <reply_to> only to understand references, abbreviations, and who is talking to whom. Never translate them.",
+            `If the text inside a <message> element is already written in ${language}, or contains nothing that needs translation, set its text to exactly ${NO_TRANSLATION_MARKER}.`
+        ]
+    );
+
+    const batchIndexes = new Map(batch.map((item, index) => [item.message.id, index]));
+    const first = batch[0].message;
+    const last = batch[batch.length - 1].message;
+    const loaded = getLoadedMessages(channelId).filter(m => !batchIndexes.has(m.id));
+
+    const contextLimit = Math.round(settings.store.contextMessages);
+    const before = contextLimit > 0
+        ? loaded.filter(m => isOlderSnowflake(m.id, first.id)).slice(-contextLimit)
+        : [];
+    const between = loaded
+        .filter(m => isOlderSnowflake(first.id, m.id) && isOlderSnowflake(m.id, last.id))
+        .slice(-MAX_INTERLEAVED_CONTEXT_MESSAGES);
+
+    const transcript = [...before, ...between, ...batch.map(item => item.message)].sort(compareMessages);
+
+    const userLines = ["<conversation>"];
+    for (const message of transcript) {
+        const index = batchIndexes.get(message.id);
+        if (index == null) {
+            userLines.push(toContextLine(message, guildId));
+            continue;
+        }
+
+        const referenced = getReferencedMessage(message);
+        if (referenced?.author)
+            userLines.push(`<reply_to>${toContextLine(referenced, guildId)}</reply_to>`);
+
+        userLines.push(
+            `<message id="${index + 1}" author="${toAttributeValue(getDisplayName(message, guildId))}">`,
+            batch[index].source,
+            "</message>"
+        );
+    }
+    userLines.push("</conversation>");
+
+    return [
+        { role: "system", content: systemContent },
         { role: "user", content: userLines.join("\n") }
     ];
 }
@@ -324,7 +488,7 @@ function readCompletionText(data: string) {
     return "";
 }
 
-async function translateMessage(message: Message, source: string): Promise<string | null> {
+async function requestCompletion(messages: { role: string; content: string; }[]) {
     const { endpoint, apiKey, model, reasoningEffort } = settings.store;
 
     if (!endpoint.trim()) throw new Error("API 엔드포인트를 설정해 주세요.");
@@ -332,7 +496,7 @@ async function translateMessage(message: Message, source: string): Promise<strin
 
     const body: Record<string, unknown> = {
         model: model.trim(),
-        messages: buildRequestMessages(message, source)
+        messages
     };
 
     if (reasoningEffort && reasoningEffort !== REASONING_EFFORT_UNSET)
@@ -354,7 +518,57 @@ async function translateMessage(message: Message, source: string): Promise<strin
     }
 
     if (!text) throw new Error("모델이 빈 응답을 보냈습니다.");
-    if (text.includes(NO_TRANSLATION_MARKER) || text === source.trim()) return null;
-
     return text;
+}
+
+/** Returns null when the message does not need a translation. */
+function normalizeTranslation(text: string, source: string) {
+    return text.includes(NO_TRANSLATION_MARKER) || text === source.trim() ? null : text;
+}
+
+async function translateMessage(message: Message, source: string): Promise<string | null> {
+    const text = await requestCompletion(buildRequestMessages(message, source));
+    return normalizeTranslation(text, source);
+}
+
+/** Reads the batch response as a map from <message> id to translated text. Malformed responses yield an empty map. */
+function parseBatchResponse(content: string) {
+    const translations = new Map<string, string>();
+
+    const start = content.indexOf("{");
+    const end = content.lastIndexOf("}");
+    if (start === -1 || end <= start) return translations;
+
+    let parsed: any;
+    try {
+        parsed = JSON.parse(content.slice(start, end + 1));
+    } catch {
+        return translations;
+    }
+
+    if (!Array.isArray(parsed?.translations)) return translations;
+
+    for (const translation of parsed.translations) {
+        if (translation?.id != null && typeof translation.text === "string" && translation.text.trim())
+            translations.set(String(translation.id), translation.text.trim());
+    }
+
+    return translations;
+}
+
+/**
+ * Translates several messages of one channel in a single request. Messages missing from the
+ * response are left out of the returned map.
+ */
+async function translateBatch(batch: QueueItem[]) {
+    const content = await requestCompletion(buildBatchRequestMessages(batch));
+    const translations = parseBatchResponse(content);
+
+    const results = new Map<string, string | null>();
+    batch.forEach((item, index) => {
+        const text = translations.get(String(index + 1));
+        if (text != null) results.set(item.message.id, normalizeTranslation(text, item.source));
+    });
+
+    return results;
 }
